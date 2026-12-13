@@ -7,8 +7,11 @@
 
   Authors of A262260: Emmanuele Villa (and Riccardo Perego, 2012 paper).
 
-  This file proves, from the combinatorial definition of triangles in
-  Pascal's triangle mod 2, all three equivalent formulas for A262260:
+  What this file proves
+  ---------------------
+  Starting directly from the combinatorial definition of triangles in
+  Pascal's triangle modulo 2 (matching the original definition and C++ code),
+  this file formally proves all three equivalent formulas for A262260:
 
   1. Simplified recurrence (n >= 1):
        a(n) = a(n - 1) + A001316(n) - A001316(n + 1) / 2
@@ -26,21 +29,72 @@
        D = A088512(n + 1)
          = A001316((n + 1 - m) / 8) - 1       if n % 8 = 7, else 0
      with m = highest power of 2 <= n + 1.
+
+  High-level proof roadmap (how to read this file)
+  ------------------------------------------------
+  - Section 1 (Pascal's Triangle & Lucas's Theorem mod 2):
+      Proves that C(n, k) is odd iff every 1-bit of k is also a 1-bit of n,
+      written bitwise as `(k &&& n) = k`.
+  - Section 2 (Bitwise Helpers):
+      Translates `(k &&& n) = k` into the carry-free disjointness form
+      `k <= n ∧ (k &&& (n - k)) = 0`, plus basic properties of bit-flipping
+      when adding/subtracting powers of 2.
+  - Section 3 (Characterization of Valid Triangles):
+      Defines a valid triangle `isTriangle i j d` (top vertex `(i, j)`,
+      side length `d >= 1`, base on row `n = i + d`, all three sides odd).
+      Proves the central theorem `isTriangle_iff`:
+        a triangle with base on row `n` is valid iff
+        `d = 2^k - 1` for some `1 <= k <= v2(n + 1)` (where `v2(n + 1)` is the
+        number of trailing 1-bits of `n`) and `j` is a bitwise submask of `n - d`.
+  - Section 4 (Counting Triangles on Row n):
+      Counts bitwise submasks (`2^(popcount x)`), sums over `k = 1..v2(n + 1)`
+      using a geometric series, and proves:
+        `deltaComb n = A001316(n) - A001316(n + 1) / 2`.
+  - Section 5 (Main OEIS Theorems):
+      Derives Formula 1 directly from `deltaComb_eq`, telescopes it to obtain
+      Formula 2 (closed form with A006046), and splits `n mod 8` into cases to
+      prove Formula 3 (the original A + B + C - D recurrence) and the identity
+      `D = A088512(n + 1)`.
+
+  How to verify
+  -------------
+  With Lean 4 installed (no Mathlib or Lake project required):
+      lean A262260.lean
+  Exit code 0 with no output means the Lean kernel verified every theorem.
 -/
 
 namespace A262260
 
-/-! ## 1. Pascal's Triangle and Lucas's Theorem (mod 2) -/
+/-!
+## 1. Pascal's Triangle and Lucas's Theorem (mod 2)
 
-/-- Binomial coefficient `choose n k`, defined by Pascal's recurrence. -/
+Goal of this section:
+  Establish `choose_odd_iff_and`: the binomial coefficient `C(n, k)` is odd
+  if and only if `(k &&& n) = k` (in binary, `k` is a submask of `n`).
+
+We prove this from scratch using only Pascal's recurrence:
+  1. First, applying Pascal's identity twice gives the mod-2 identity
+     `C(n+2, k+2) ≡ C(n, k) + C(n, k+2) (mod 2)` because the middle term
+     `2 * C(n, k+1)` vanishes modulo 2.
+  2. By induction on `a`, this gives the even-row half of Lucas's theorem:
+     `C(2a, 2c) ≡ C(a, c)` and `C(2a, 2c+1) ≡ 0 (mod 2)`.
+  3. One more step of Pascal's identity handles odd rows `2a + 1`, giving
+     the full Lucas recurrence `C(n, k) ≡ C(n/2, k/2) * C(n%2, k%2) (mod 2)`.
+  4. Strong induction on `n` converts this into the bit-by-bit condition.
+-/
+
+/-- Binomial coefficient `C(n, k)` (row `n`, column `k`, both 0-indexed),
+    defined recursively by Pascal's identity. -/
 def choose : Nat → Nat → Nat
   | _, 0 => 1
   | 0, _ + 1 => 0
   | n + 1, k + 1 => choose n k + choose n (k + 1)
 
+/-- The leftmost entry of every row in Pascal's triangle is 1: `C(n, 0) = 1`. -/
 theorem choose_zero_right (n : Nat) : choose n 0 = 1 := by
   cases n <;> rfl
 
+/-- Entries outside Pascal's triangle are 0: if `n < k`, then `C(n, k) = 0`. -/
 theorem choose_eq_zero_of_lt {n k : Nat} (h : n < k) : choose n k = 0 := by
   induction n generalizing k with
   | zero =>
@@ -254,7 +308,27 @@ theorem choose_odd_iff_and (n k : Nat) :
     rw [Nat.testBit_and, hb, Bool.true_and] at this
     exact this
 
-/-! ## 2. Bitwise Lemmas and Disjointness Characterization -/
+/-!
+## 2. Bitwise Lemmas and Disjointness Characterization
+
+Goal of this section:
+  Rephrase Lucas's condition in a form that makes triangle sides trivial to analyze:
+    `C(n, k)` is odd  <=>  `k <= n ∧ (k &&& (n - k)) = 0`
+  (i.e. `k` and `n - k` have no overlapping 1-bits, so adding them produces no carries).
+
+Why this form is so useful:
+  Along the three sides of a triangle with top `(i, j)` and `m = i - j`:
+  - Right hypotenuse `(i + t, j + t)`: `(i + t) - (j + t) = m` is constant!
+    So oddness becomes `(j + t) &&& m = 0`.
+  - Left vertical leg `(i + t, j)`: `j` is constant!
+    So oddness becomes `j &&& (m + t) = 0`.
+  - Horizontal base `(i + d, j + t)`: oddness becomes `(j + t) &&& (m + d - t) = 0`.
+
+We also prove small bit-manipulation facts needed in Section 3:
+  - Adding/subtracting `2^b` flips bit `b` (`testBit_add_two_pow`, `testBit_sub_two_pow`).
+  - `2^k ∣ x` iff the lowest `k` bits of `x` are all 0 (`dvd_two_pow_iff_testBit`).
+  - For any `t < 2^k`, `t` and `(2^k - 1) - t` are bitwise disjoint (`and_complement_eq_zero`).
+-/
 
 /-- If `a &&& b = 0`, addition has no carries: `(a + b).testBit r = (a.testBit r || b.testBit r)`. -/
 theorem testBit_add_of_and_eq_zero {a b : Nat} (h : a &&& b = 0) (r : Nat) :
@@ -412,7 +486,31 @@ theorem and_complement_eq_zero {k t : Nat} (ht : t < 2 ^ k) :
     simp [hbk]
   exact (and_sub_eq_zero_of_testBit_imp h1).2
 
-/-! ## 3. Combinatorial Definition of A262260 and Characterization -/
+/-!
+## 3. Combinatorial Definition of A262260 and Characterization
+
+Goal of this section:
+  1. Formalize the exact geometric notion of a valid triangle in Pascal's triangle
+     modulo 2 (`isTriangle i j d`), matching the OEIS diagram and the C++ program
+     in the 2012 paper.
+  2. Define the 2-adic valuation `v2 x` (so `v2 (n + 1)` equals the number of
+     trailing 1-bits in the binary expansion of `n`).
+  3. Prove `isTriangle_iff`: the triangles whose base lies on row `n` are in exact
+     correspondence with pairs `(k, j)` where:
+       - `1 <= k <= v2 (n + 1)` (the side length MUST be `d = 2^k - 1`), and
+       - `(j &&& (n - d)) = j` (`j` is a bitwise submask of the top row `i = n - d`).
+
+Key intuition for the forward direction of `isTriangle_iff`:
+  Let `m = i - j` and let `k = log2(d) + 1` so `2^(k-1) <= d < 2^k`.
+  - For any bit `r < k`, we have `2^r <= d`. Because `(j + t) &&& m = 0` holds for
+    both `t = 0` and `t = 2^r` (and adding `2^r` flips bit `r` of `j`), bit `r` of `m`
+    must be 0. Symmetrically, bit `r` of `j` must be 0. Thus `2^k ∣ j` and `2^k ∣ m`.
+  - Since the bottom `k` bits of `j` and `m` are 0, the base condition
+    `(j + t) &&& (m + d - t) = 0` forces `t &&& (d - t) = 0` for all `t <= d`.
+  - If `d` had any 0-bit at position `r < k`, choosing `t = 2^r <= d` would flip
+    bit `r` of `d - 2^r` to 1, giving a 1-bit collision at position `r`!
+  - Therefore all `k` lowest bits of `d` are 1, i.e. `d = 2^k - 1`.
+-/
 
 /-- A valid triangle in Pascal's triangle mod 2 with top vertex `(i, j)` and side length `d ≥ 1`.
     Its three sides are:
@@ -425,11 +523,14 @@ def isTriangle (i j d : Nat) : Prop :=
     choose (i + d) (j + t) % 2 = 1 ∧
     choose (i + t) (j + t) % 2 = 1
 
+/-- `isTriangle i j d` is decidable (we only check finitely many `t ≤ d`),
+    which lets us count triangles directly and evaluate concrete values in Lean. -/
 instance (i j d : Nat) : Decidable (isTriangle i j d) := by
   unfold isTriangle
   infer_instance
 
-/-- 2-adic valuation `v2 x`: exponent of the highest power of 2 dividing `x` (0 if `x = 0`). -/
+/-- 2-adic valuation `v2 x`: exponent of the highest power of 2 dividing `x` (0 if `x = 0`).
+    Note that `v2 (n + 1)` is the number of trailing 1-bits in the binary expansion of `n`. -/
 def v2 (x : Nat) : Nat :=
   if h : x = 0 then 0
   else if x % 2 = 0 then v2 (x / 2) + 1
@@ -438,6 +539,7 @@ termination_by x
 decreasing_by
   exact Nat.div_lt_self (Nat.pos_of_ne_zero h) (by omega)
 
+/-- `2^(v2 x)` always divides `x`. -/
 theorem two_pow_v2_dvd (x : Nat) : 2 ^ v2 x ∣ x := by
   induction x using Nat.strongRecOn with
   | ind x ih =>
@@ -454,6 +556,7 @@ theorem two_pow_v2_dvd (x : Nat) : 2 ^ v2 x ∣ x := by
         omega
       · simp
 
+/-- `v2 x` is maximal: for `x ≠ 0`, `2^(v2 x + 1)` does NOT divide `x`. -/
 theorem not_two_pow_v2_succ_dvd {x : Nat} (hx : x ≠ 0) : ¬ (2 ^ (v2 x + 1) ∣ x) := by
   induction x using Nat.strongRecOn with
   | ind x ih =>
@@ -475,6 +578,7 @@ theorem not_two_pow_v2_succ_dvd {x : Nat} (hx : x ≠ 0) : ¬ (2 ^ (v2 x + 1) �
       simp only [Nat.zero_add, Nat.pow_one] at hq
       omega
 
+/-- Characterization of `v2`: for `x ≠ 0`, `2^k ∣ x` iff `k ≤ v2 x`. -/
 theorem two_pow_dvd_iff_le_v2 {x k : Nat} (hx : x ≠ 0) :
     2 ^ k ∣ x ↔ k ≤ v2 x := by
   constructor
@@ -672,17 +776,38 @@ theorem isTriangle_iff (n d j : Nat) (hd1 : 1 ≤ d) (hdn : d ≤ n) :
       cases hm' : m.testBit r <;> simp [hm'] at h1 h2 ⊢
       exact ⟨by cases hj : j.testBit r <;> simp_all [m], h2⟩
 
-/-! ## 4. Finite Counting, Popcount, and OEIS Sequences -/
+/-!
+## 4. Finite Counting, Popcount, and OEIS Sequences
 
-/-- Sum of `f x` for `x = 0, 1, ..., bound - 1`. -/
+Goal of this section:
+  Turn the structural theorem `isTriangle_iff` into an exact count `deltaComb_eq`:
+    `deltaComb n = A001316 n - A001316 (n + 1) / 2`.
+
+How the counting works:
+  1. `deltaComb n` sums, over all candidate side lengths `d = 1..n`, the number
+     of valid starting columns `j` on row `i = n - d`.
+  2. `aComb n` is the cumulative sum `deltaComb 0 + ... + deltaComb n` = A262260(n).
+  3. By `isTriangle_iff`, only `d = 2^k - 1` (for `1 <= k <= v = v2(n + 1)`)
+     contribute nonzero terms.
+  4. For each such `k`, the valid columns `j` are precisely the bitwise submasks of
+     `n - (2^k - 1)`, and there are `2^(popcount (n - (2^k - 1))) = 2^(popcount n - k)`
+     of them (`countRange_submasks` + `popcount_sub_two_pow_sub_one`).
+  5. Summing the geometric series over `k = 1..v` yields:
+       `2^(popcount n) - 2^(popcount n - v)`.
+  6. Since `popcount (n + 1) = popcount n - v + 1` (`popcount_succ`), the second
+     term is precisely `2^(popcount (n + 1)) / 2 = A001316(n + 1) / 2`!
+-/
+
+/-- Finite sum `f 0 + f 1 + ... + f (bound - 1)`. -/
 def sumRange : Nat → (Nat → Nat) → Nat
   | 0, _ => 0
   | m + 1, f => sumRange m f + f m
 
-/-- Count of `x < bound` satisfying `p x = true`. -/
+/-- Count of natural numbers `x < bound` satisfying the boolean predicate `p x`. -/
 def countRange (bound : Nat) (p : Nat → Bool) : Nat :=
   sumRange bound (fun x => if p x then 1 else 0)
 
+/-- If two functions agree on `0..bound-1`, their `sumRange` values are equal. -/
 theorem sumRange_congr {bound : Nat} {f g : Nat → Nat} (h : ∀ x < bound, f x = g x) :
     sumRange bound f = sumRange bound g := by
   induction bound with
@@ -691,23 +816,27 @@ theorem sumRange_congr {bound : Nat} {f g : Nat → Nat} (h : ∀ x < bound, f x
     simp only [sumRange]
     rw [ih (fun x hx => h x (by omega)), h m (by omega)]
 
+/-- Summing the constant 0 function gives 0. -/
 theorem sumRange_zero (bound : Nat) : sumRange bound (fun _ => 0) = 0 := by
   induction bound with
   | zero => rfl
   | succ m ih => simp [sumRange, ih]
 
+/-- Linearity of `sumRange` with respect to addition. -/
 theorem sumRange_add (bound : Nat) (f g : Nat → Nat) :
     sumRange bound (fun x => f x + g x) = sumRange bound f + sumRange bound g := by
   induction bound with
   | zero => rfl
   | succ m ih => simp only [sumRange, ih]; omega
 
+/-- Pulling a constant factor out of `sumRange`. -/
 theorem sumRange_mul_left (bound c : Nat) (f : Nat → Nat) :
     sumRange bound (fun x => c * f x) = c * sumRange bound f := by
   induction bound with
   | zero => simp [sumRange]
   | succ m ih => simp only [sumRange, ih, Nat.mul_add]
 
+/-- Splitting a sum over `0..2m-1` into its even indices `2j` and odd indices `2j+1`. -/
 theorem sumRange_two_mul (m : Nat) (f : Nat → Nat) :
     sumRange (2 * m) f = sumRange m (fun j => f (2 * j)) + sumRange m (fun j => f (2 * j + 1)) := by
   induction m with
@@ -1130,7 +1259,29 @@ theorem deltaComb_eq (n : Nat) :
   unfold A001316
   rw [hpc_succ, Nat.pow_succ, Nat.mul_div_left _ (by omega : 0 < 2)]
 
-/-! ## 5. Main Theorems: All Three OEIS A262260 Formulas -/
+/-!
+## 5. Main Theorems: All Three OEIS A262260 Formulas
+
+Now that `deltaComb_eq` gives the exact number of new triangles on every row `n`,
+all three OEIS formulas follow cleanly:
+
+1. `aComb_recurrence_simplified`:
+     `a(n) = a(n - 1) + A001316(n) - A001316(n + 1) / 2`  (for `n ≥ 1`)
+2. `aComb_closed_form`:
+     `a(n) = (A006046(n + 1) - A001316(n + 1) + 1) / 2`   (for `n ≥ 0`)
+   proved by telescoping `2 * a(n) + A001316(n + 1) = A006046(n + 1) + 1`.
+3. `aComb_oeis_recurrence`:
+     `a(n) = a(n - 1) + A + B + C - D`                     (for `n > 1`)
+   together with `coeffD_eq_A088512` showing that `D = A088512(n + 1)` for all
+   `n ≡ 7 (mod 8)`.
+   Why `A + B + C - D` works for all `n`:
+     - `n` even: all four terms vanish, and `A001316(n) - A001316(n+1)/2 = 0`.
+     - `n ≡ 1 (mod 4)`: `v2(n+1) = 1`, `A = 2^(wt(n)-1)` matches `2^wt(n) - 2^(wt(n)-1)`.
+     - `n ≡ 3 (mod 8)`: `v2(n+1) = 2`, `A + B = 3 * 2^(wt(n)-2)` matches `2^wt(n) - 2^(wt(n)-2)`.
+     - `n ≡ 7 (mod 8)`: `v2(n+1) ≥ 3`, `A + B + C = 2^wt(n) - 1`, and subtracting
+       `D = 2^(wt(n+1) - 1) - 1 = A001316(n+1)/2 - 1` cancels the `-1` and leaves
+       `2^wt(n) - A001316(n+1)/2`!
+-/
 
 /-- **Formula 1 (Simplified recurrence)**:
     For all `n ≥ 1`, `aComb n = aComb (n - 1) + A001316 n - A001316 (n + 1) / 2`. -/
@@ -1212,15 +1363,24 @@ theorem aComb_closed_form (n : Nat) :
 
 /-! ### Original OEIS A262260 Recurrence (A, B, C, D Coefficients) -/
 
+/-- Coefficient `A` in the OEIS A262260 recurrence:
+    `A001316(n - 1)` when `n ≡ 1 (mod 2)`, and `0` otherwise. -/
 def coeffA (n : Nat) : Nat :=
   if n % 2 = 1 then A001316 (n - 1) else 0
 
+/-- Coefficient `B` in the OEIS A262260 recurrence:
+    `A001316(n - 3)` when `n ≡ 3 (mod 4)`, and `0` otherwise. -/
 def coeffB (n : Nat) : Nat :=
   if n % 4 = 3 then A001316 (n - 3) else 0
 
+/-- Coefficient `C` in the OEIS A262260 recurrence:
+    `B - 1` when `n ≡ 7 (mod 8)`, and `0` otherwise. -/
 def coeffC (n : Nat) : Nat :=
   if n % 8 = 7 then coeffB n - 1 else 0
 
+/-- Coefficient `D` in the OEIS A262260 recurrence:
+    `A001316((n + 1 - m) / 8) - 1` when `n ≡ 7 (mod 8)` (where `m` is the highest
+    power of 2 `≤ n + 1`), and `0` otherwise. -/
 def coeffD (n : Nat) : Nat :=
   if n % 8 = 7 then A001316 ((n + 1 - highestPow2Le (n + 1)) / 8) - 1 else 0
 
